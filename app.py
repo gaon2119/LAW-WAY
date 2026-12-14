@@ -1,14 +1,13 @@
 import streamlit as st
 import json
-from datetime import datetime
-from pathlib import Path
+from datetime import datetime, timezone
+from supabase import create_client
+from postgrest.exceptions import APIError
 
 st.set_page_config(page_title="LAW:WAY | 생활법률 도우미", page_icon="⚖️", layout="centered")
 
-# -----------------------------
 # LAW:WAY - 대학생 생활법률 안내 프로토타입
 # 실제 법률 자문이 아닌 일반적인 정보 안내용 시연 서비스입니다.
-# -----------------------------
 
 CASES = {
     "아르바이트 임금 체불": {
@@ -70,12 +69,44 @@ CASES = {
     },
 }
 
-DISCLAIMER = "이 사이트는 수업 과제를 위한 모의 서비스이며, 일반적인 정보 제공을 목적으로 합니다. 실제 사건의 법률 판단이나 결과를 보장하지 않습니다. 주민등록번호, 계좌 비밀번호 등 민감한 개인정보는 입력하지 마세요."
+DISCLAIMER = (
+    "이 사이트는 수업 과제를 위한 모의 서비스이며, 일반적인 정보 제공을 목적으로 합니다. "
+    "실제 사건의 법률 판단이나 결과를 보장하지 않습니다. "
+    "익명 공개 게시판이므로 이름, 전화번호, 계좌번호, 주소, 학교·직장명 등 "
+    "개인을 알아볼 수 있는 정보와 비밀번호는 입력하지 마세요."
+)
 
-if "records" not in st.session_state:
-    st.session_state.records = []
-if "page" not in st.session_state:
-    st.session_state.page = "새 민원 접수"
+def get_supabase():
+    """Streamlit Cloud Secrets에 저장한 공개용 Supabase URL/key로 연결합니다."""
+    url = st.secrets.get("SUPABASE_URL", "")
+    key = st.secrets.get("SUPABASE_KEY", "")
+    if not url or not key:
+        return None
+    return create_client(url, key)
+
+def load_records(client):
+    response = (
+        client.table("lawway_cases")
+        .select("id, case_type, details, description, done, created_at")
+        .order("created_at", desc=True)
+        .execute()
+    )
+    return response.data or []
+
+def save_record(client, record):
+    payload = {
+        "case_type": record["case_type"],
+        "details": record["details"],
+        "description": record["description"],
+        "done": record["done"],
+    }
+    client.table("lawway_cases").insert(payload).execute()
+
+try:
+    supabase = get_supabase()
+except Exception as e:
+    supabase = None
+    st.error(f"Supabase 연결 설정을 확인해 주세요: {e}")
 
 st.markdown("""
 <style>
@@ -99,6 +130,12 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 st.markdown(f'<div class="note">⚠️ {DISCLAIMER}</div>', unsafe_allow_html=True)
+
+if supabase is None:
+    st.warning(
+        "공동 사건 저장 기능을 사용하려면 Supabase 연결 설정이 필요합니다. "
+        "아래 안내대로 Supabase 프로젝트와 Streamlit Secrets를 먼저 설정해 주세요."
+    )
 
 page = st.radio("메뉴", ["새 민원 접수", "이전 사건 기록"], horizontal=True, label_visibility="collapsed")
 
@@ -127,21 +164,23 @@ if page == "새 민원 접수":
             "case_type": case_type,
             "details": details,
             "description": description,
-            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
             "done": [],
         }
 
     if "current_case" in st.session_state:
         current = st.session_state.current_case
         selected = CASES[current["case_type"]]
+
         st.markdown('<div class="step">2단계 · 해결 방법 및 관련 기관 확인</div>', unsafe_allow_html=True)
         st.markdown('<div class="panel">', unsafe_allow_html=True)
         st.subheader("🧭 기본 대응 방법")
         for i, item in enumerate(selected["solutions"], 1):
             st.write(f"**{i}.** {item}")
+
         st.subheader("📎 준비하면 좋은 증거 자료")
         for item in selected["evidence"]:
             st.write(f"• {item}")
+
         st.subheader("🏛️ 관련 기관 안내")
         for name, phone, desc, when, url in selected["agencies"]:
             st.markdown(f"**{name}**")
@@ -159,49 +198,78 @@ if page == "새 민원 접수":
         for i, item in enumerate(selected["checklist"]):
             if st.checkbox(item, key=f"{current['case_type']}_{i}"):
                 completed.append(item)
+
         progress = len(completed) / len(selected["checklist"])
         st.progress(progress)
         st.write(f"진행률: **{int(progress*100)}%** ({len(completed)}/{len(selected['checklist'])})")
 
         if st.button("이 사건 기록 저장하기", type="primary", use_container_width=True):
-            record = dict(current)
-            record["done"] = completed
-            st.session_state.records.append(record)
-            del st.session_state.current_case
-            st.success("이 브라우저 세션의 사건 기록에 저장했어요. '이전 사건 기록'에서 확인할 수 있습니다.")
-            st.rerun()
+            if supabase is None:
+                st.error("아직 Supabase가 연결되지 않았어요. 연결 설정 후 다시 저장해 주세요.")
+            else:
+                try:
+                    record = dict(current)
+                    record["done"] = completed
+                    save_record(supabase, record)
+                    del st.session_state.current_case
+                    st.success("익명 사건 기록을 공동 데이터베이스에 저장했어요!")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"저장하지 못했어요. Supabase 테이블과 권한 설정을 확인해 주세요. 오류: {e}")
 
 elif page == "이전 사건 기록":
     st.header("📁 이전 사건 기록")
-    st.caption("기록은 현재 접속 세션에 보관됩니다. 파일로 내려받아 나중에 다시 불러올 수 있습니다.")
-    if not st.session_state.records:
-        st.info("아직 저장된 사건이 없습니다. '새 민원 접수'에서 사건을 진행해 보세요.")
+    st.caption("모든 사용자가 등록한 익명 사건 기록을 함께 확인할 수 있습니다.")
+
+    if supabase is None:
+        st.info("Supabase 연결을 완료하면 전체 사용자의 사건 기록이 여기에 표시됩니다.")
+        records = []
     else:
-        for idx, record in enumerate(reversed(st.session_state.records), 1):
-            case = CASES[record["case_type"]]
+        try:
+            records = load_records(supabase)
+        except Exception as e:
+            records = []
+            st.error(f"사건 목록을 불러오지 못했어요. 테이블과 읽기 권한을 확인해 주세요. 오류: {e}")
+
+    st.metric("공동 사건 기록 수", len(records))
+
+    if not records:
+        st.info("아직 등록된 사건이 없습니다. '새 민원 접수'에서 첫 사건을 등록해 보세요.")
+    else:
+        for idx, record in enumerate(records, 1):
+            case_type_value = record.get("case_type", "기타")
+            case = CASES.get(case_type_value, {"checklist": []})
             total = len(case["checklist"])
-            done = len(record.get("done", []))
-            with st.expander(f"{idx}. {record['case_type']} · {record['created_at']} · 진행률 {int(done/total*100)}%"):
-                for key, value in record["details"].items():
+            done_list = record.get("done") or []
+            done_count = len(done_list)
+            created = record.get("created_at", "")
+            if created:
+                try:
+                    created = datetime.fromisoformat(created.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+                except Exception:
+                    pass
+            progress_percent = int(done_count / total * 100) if total else 0
+
+            with st.expander(f"{idx}. {case_type_value} · {created} · 진행률 {progress_percent}%"):
+                for key, value in (record.get("details") or {}).items():
                     st.write(f"**{key}:** {value}")
                 if record.get("description"):
                     st.write(record["description"])
-                st.write(f"완료한 체크리스트: {done}/{total}")
+                st.write(f"완료한 체크리스트: {done_count}/{total}")
+                if done_list:
+                    for item in done_list:
+                        st.write(f"☑️ {item}")
+                st.caption("익명으로 등록된 공동 사건 기록입니다.")
+
     st.divider()
-    export_data = json.dumps(st.session_state.records, ensure_ascii=False, indent=2)
-    st.download_button("사건 기록 JSON 파일 다운로드", export_data, file_name="law_way_records.json", mime="application/json", use_container_width=True)
-    uploaded = st.file_uploader("이전에 다운로드한 사건 기록 불러오기", type=["json"])
-    if uploaded is not None:
-        try:
-            imported = json.load(uploaded)
-            if isinstance(imported, list):
-                st.session_state.records.extend(imported)
-                st.success("기록을 불러왔습니다.")
-                st.rerun()
-            else:
-                st.error("올바른 LAW:WAY 기록 파일이 아닙니다.")
-        except Exception:
-            st.error("파일을 읽지 못했습니다. JSON 파일을 확인해 주세요.")
+    if supabase is not None:
+        st.download_button(
+            "전체 사건 기록 JSON 파일 다운로드",
+            json.dumps(records, ensure_ascii=False, indent=2, default=str),
+            file_name="law_way_shared_records.json",
+            mime="application/json",
+            use_container_width=True,
+        )
 
 st.divider()
 st.caption("LAW:WAY · 수업 과제용 프로토타입 | 실제 민원 접수 기관과 연결된 서비스가 아닙니다.")
